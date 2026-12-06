@@ -64,7 +64,9 @@ function classify(url, contentType) {
 // the film, so "the first stream" or "the latest stream" is often the advert. The film is the
 // longest stream the page loads: read each manifest's duration and prefer the longest.
 function manifestSeconds(text) {
-  const m = /mediaPresentationDuration="P(?:T)?(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?"/.exec(text);
+  const m = /mediaPresentationDuration="P(?:T)?(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?"/.exec(
+    text,
+  );
   if (m && (m[1] || m[2] || m[3])) return Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
   if (text.includes("#EXTINF") && text.includes("#EXT-X-ENDLIST")) {
     let sum = 0;
