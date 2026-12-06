@@ -240,6 +240,15 @@ export class VideoCacheService {
     }
   }
 
+  async playlistSeconds(assetHash: string): Promise<number> {
+    try {
+      const text = await readFile(this.playlistPath(assetHash), "utf-8");
+      return [...text.matchAll(/^#EXTINF:([\d.]+)/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
+    } catch {
+      return 0;
+    }
+  }
+
   // Terminates an event playlist whose writer died, so players treat it as a finished (shorter)
   // video rather than a live stream waiting for more.
   async closePlaylist(assetHash: string): Promise<void> {

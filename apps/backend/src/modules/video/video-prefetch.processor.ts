@@ -6,6 +6,7 @@ import { DRIZZLE_CLIENT, type DrizzleDb } from "../../database/drizzle.module";
 import { roomVideos, videoAssets } from "../../database/schema";
 import { RoomGateway } from "../gateway/room.gateway";
 import { RoomQueueService } from "./room-queue.service";
+import { startDashRetryProxy } from "./dash-retry-proxy";
 import { toVideoAssetDto } from "./video.presenter";
 import { READY_AFTER_SEGMENTS, VideoCacheService } from "./video-cache.service";
 import { type ResolvedPlayback, VideoResolverService } from "./video-resolver.service";
@@ -184,7 +185,43 @@ export class VideoPrefetchProcessor extends WorkerHost {
     }
   }
 
+  // DASH from film-site CDNs loses segments for a few seconds at a time; see dash-retry-proxy.ts.
+  // Only for pages the sniffer resolved — platform links (YouTube etc.) go through yt-dlp as before.
   private async remuxDirectMp4(
+    assetId: string,
+    assetHash: string,
+    sourceUrl: string,
+    headers: Record<string, string>,
+    audioUrl?: string,
+    isLive = false,
+    pageUrl?: string,
+  ): Promise<void> {
+    const proxy =
+      pageUrl && !this.resolver.isExtractorHost(pageUrl) ? await startDashRetryProxy(sourceUrl, headers) : null;
+    try {
+      await this.remuxDirectMp4Inner(
+        assetId,
+        assetHash,
+        proxy ? proxy.manifestUrl : sourceUrl,
+        headers,
+        audioUrl,
+        isLive,
+        pageUrl,
+      );
+    } finally {
+      proxy?.close();
+    }
+    if (proxy?.expectedSeconds) {
+      const got = await this.cache.playlistSeconds(assetHash);
+      if (got < proxy.expectedSeconds * 0.95) {
+        this.logger.warn(
+          `asset ${assetId} is shorter than the source: ${Math.round(got)} s of ${Math.round(proxy.expectedSeconds)} s`,
+        );
+      }
+    }
+  }
+
+  private async remuxDirectMp4Inner(
     assetId: string,
     assetHash: string,
     sourceUrl: string,
