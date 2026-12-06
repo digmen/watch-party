@@ -60,11 +60,26 @@ function classify(url, contentType) {
   return null;
 }
 
-// Prefer an HLS master playlist (all qualities), then any HLS, then DASH, then the biggest mp4.
+// Players run a pre-roll advert (itself a full DASH/HLS stream, sometimes half an hour long) before
+// the film, so "the first stream" or "the latest stream" is often the advert. The film is the
+// longest stream the page loads: read each manifest's duration and prefer the longest.
+function manifestSeconds(text) {
+  const m = /mediaPresentationDuration="P(?:T)?(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?"/.exec(text);
+  if (m && (m[1] || m[2] || m[3])) return Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
+  if (text.includes("#EXTINF") && text.includes("#EXT-X-ENDLIST")) {
+    let sum = 0;
+    for (const x of text.matchAll(/#EXTINF:([\d.]+)/g)) sum += Number(x[1]);
+    return sum;
+  }
+  return 0;
+}
+
+// Longest known duration first; then an HLS master playlist (all qualities), any HLS, DASH, and the
+// biggest mp4; the latest request breaks a tie.
 function pick(found) {
   if (found.length === 0) return null;
   const rank = (f) => (f.kind === "hls" ? (f.master ? 4 : 3) : f.kind === "dash" ? 2 : 1);
-  return [...found].sort((a, b) => rank(b) - rank(a) || b.len - a.len || b.at - a.at)[0];
+  return [...found].sort((a, b) => b.dur - a.dur || rank(b) - rank(a) || b.len - a.len || b.at - a.at)[0];
 }
 
 const TRIGGERS = [
@@ -98,8 +113,27 @@ async function sniff(pageUrl) {
     context.on("page", (p) => {
       if (p !== page) p.close().catch(() => {});
     });
+    // After the page itself has loaded, ads must not be able to navigate the tab away (a click on
+    // an overlay opens another film's page, and then we would sniff the wrong film).
+    let mainLoaded = false;
+    let mainStatus = 0;
+    let pageTitle = null;
+    page.on("response", (res) => {
+      const rq = res.request();
+      if (!mainLoaded && rq.isNavigationRequest() && rq.frame() === page.mainFrame() && res.status() < 300) {
+        mainLoaded = true;
+        mainStatus = res.status();
+      } else if (!mainLoaded && rq.isNavigationRequest() && rq.frame() === page.mainFrame() && res.status() >= 400) {
+        mainLoaded = true;
+        mainStatus = res.status();
+      }
+    });
+    page.once("domcontentloaded", async () => {
+      pageTitle = (await page.title().catch(() => "")) || null;
+    });
     await context.route("**/*", async (route) => {
       const req = route.request();
+      if (mainLoaded && req.isNavigationRequest() && req.frame() === page.mainFrame()) return route.abort();
       let u;
       try {
         u = new URL(req.url());
@@ -122,9 +156,12 @@ async function sniff(pageUrl) {
       // Tiny mp4 responses are ad stingers / previews, not the film.
       if (kind === "mp4" && len > 0 && len < 1_500_000) return;
       let master = false;
-      if (kind === "hls") {
+      let dur = 0;
+      if (kind === "hls" || kind === "dash") {
         try {
-          master = (await res.text()).includes("#EXT-X-STREAM-INF");
+          const text = await res.text();
+          master = kind === "hls" && text.includes("#EXT-X-STREAM-INF");
+          dur = manifestSeconds(text);
         } catch {
           // body not readable (already consumed): treat as a plain playlist
         }
@@ -134,6 +171,7 @@ async function sniff(pageUrl) {
         url,
         kind,
         master,
+        dur,
         len,
         referer: req.headers().referer,
         origin: req.headers().origin,
@@ -148,7 +186,11 @@ async function sniff(pageUrl) {
       await new Promise((r) => setTimeout(r, 1000));
       attempt++;
       const best = pick(found);
-      if (best && (best.master || Date.now() - best.at > 2500)) break;
+      // The film's manifest may be requested only after the advert has started: after the first
+      // stream appears keep listening for a longer one (unless this one is already a feature-length).
+      const first = found.length ? Math.min(...found.map((f) => f.at)) : 0;
+      const longEnough = best && best.dur >= 3000;
+      if (best && Date.now() - best.at > 2500 && (longEnough || Date.now() - first > 14_000)) break;
       if (attempt === 2 || attempt % 3 === 0) {
         for (const frame of page.frames()) {
           // 1) ask any <video> to play  2) press common play buttons  3) click the middle of the page
@@ -172,7 +214,12 @@ async function sniff(pageUrl) {
     }
 
     const best = pick(found);
+    if (mainStatus >= 400 && !best) return { ok: false, error: `Страница недоступна (HTTP ${mainStatus})` };
     if (!best) return { ok: false, error: "Не нашёл видео на этой странице" };
+    console.log(
+      `sniff ${pageUrl}: ${found.length} streams: ` +
+        found.map((f) => `${f.kind}/${Math.round(f.dur)}s${f === best ? "*" : ""}`).join(", "),
+    );
     const cookies = await context.cookies(best.url).catch(() => []);
     const headers = {
       "User-Agent": UA,
@@ -183,7 +230,7 @@ async function sniff(pageUrl) {
     return {
       ok: true,
       media: { url: best.url, kind: best.kind, headers },
-      title: (await page.title().catch(() => "")) || null,
+      title: pageTitle || (await page.title().catch(() => "")) || null,
     };
   } finally {
     await browser.close().catch(() => {});
