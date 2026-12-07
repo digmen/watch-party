@@ -7,6 +7,7 @@ import { roomVideos, videoAssets } from "../../database/schema";
 import { RoomGateway } from "../gateway/room.gateway";
 import { startDashRetryProxy } from "./dash-retry-proxy";
 import { RoomQueueService } from "./room-queue.service";
+import { findStillStretch, inspectStart, START_WINDOW_SECONDS } from "./static-picture";
 import { toVideoAssetDto } from "./video.presenter";
 import { READY_AFTER_SEGMENTS, VideoCacheService } from "./video-cache.service";
 import { type ResolvedPlayback, VideoResolverService } from "./video-resolver.service";
@@ -24,6 +25,9 @@ export interface PrefetchJobData {
 const REMUX_TIMEOUT_MS = 2 * 60 * 60_000;
 // A live broadcast is captured for as long as it runs, capped so a forgotten room cannot fill the disk.
 const LIVE_CAPTURE_TIMEOUT_MS = 6 * 60 * 60_000;
+// How many times a film is fetched while its start is a still picture. The last copy is shown as it
+// is: better a doubtful video than none, should the check ever be wrong.
+const STILL_ATTEMPTS = 3;
 
 // Three at once: a long film keeps its slot for the whole download (playback starts early, the job
 // does not end early), and with a single slot one big video would block everyone else's.
@@ -35,6 +39,7 @@ const LIVE_CAPTURE_TIMEOUT_MS = 6 * 60 * 60_000;
 @Processor("video-prefetch", { concurrency: 3 })
 export class VideoPrefetchProcessor extends WorkerHost {
   private readonly logger = new Logger(VideoPrefetchProcessor.name);
+  protected stillRetryPauseMs = 15_000;
 
   constructor(
     @Inject(DRIZZLE_CLIENT) private readonly db: DrizzleDb,
@@ -185,8 +190,9 @@ export class VideoPrefetchProcessor extends WorkerHost {
     }
   }
 
-  // DASH from film-site CDNs loses segments for a few seconds at a time; see dash-retry-proxy.ts.
-  // Only for pages the sniffer resolved — platform links (YouTube etc.) go through yt-dlp as before.
+  // DASH from film-site CDNs loses segments for a few seconds at a time (see dash-retry-proxy.ts) and
+  // sometimes serves a still splash instead of the film (see static-picture.ts). Both protections are
+  // only for pages the sniffer resolved — platform links (YouTube etc.) go through yt-dlp as before.
   private async remuxDirectMp4(
     assetId: string,
     assetHash: string,
@@ -196,28 +202,68 @@ export class VideoPrefetchProcessor extends WorkerHost {
     isLive = false,
     pageUrl?: string,
   ): Promise<void> {
-    const proxy =
-      pageUrl && !this.resolver.isExtractorHost(pageUrl) ? await startDashRetryProxy(sourceUrl, headers) : null;
-    try {
-      await this.remuxDirectMp4Inner(
-        assetId,
-        assetHash,
-        proxy ? proxy.manifestUrl : sourceUrl,
-        headers,
-        audioUrl,
-        isLive,
-        pageUrl,
-      );
-    } finally {
-      proxy?.close();
+    let source = { url: sourceUrl, headers, audioUrl };
+    for (let attempt = 1; ; attempt++) {
+      const proxy =
+        pageUrl && !this.resolver.isExtractorHost(pageUrl) ? await this.openProxy(source.url, source.headers) : null;
+      const filmCdn = proxy !== null && !isLive;
+      let outcome: "done" | "still";
+      try {
+        outcome = await this.remuxDirectMp4Inner(
+          assetId,
+          assetHash,
+          proxy ? proxy.manifestUrl : source.url,
+          source.headers,
+          source.audioUrl,
+          isLive,
+          pageUrl,
+          filmCdn && attempt < STILL_ATTEMPTS,
+        );
+      } finally {
+        proxy?.close();
+      }
+
+      if (outcome === "done") {
+        if (proxy?.expectedSeconds) await this.reportDoubts(assetId, assetHash, proxy.expectedSeconds, filmCdn);
+        return;
+      }
+
+      this.logger.warn(`asset ${assetId} starts with a still picture, fetching again (attempt ${attempt})`);
+      await this.cache.evictDir(assetHash);
+      await new Promise((r) => setTimeout(r, this.stillRetryPauseMs));
+      try {
+        const again = await this.resolver.resolveForFetch(pageUrl as string);
+        if (again.kind === "direct_mp4") {
+          source = { url: again.playbackUrl, headers: again.headers, audioUrl: again.audioUrl };
+        }
+      } catch (err) {
+        this.logger.warn(`asset ${assetId} could not be resolved again: ${(err as Error).message}`);
+      }
     }
-    if (proxy?.expectedSeconds) {
-      const got = await this.cache.playlistSeconds(assetHash);
-      if (got < proxy.expectedSeconds * 0.95) {
+  }
+
+  protected openProxy(url: string, headers: Record<string, string>) {
+    return startDashRetryProxy(url, headers);
+  }
+
+  // What a finished download cannot fix by itself, but must not stay unnoticed in the logs.
+  private async reportDoubts(assetId: string, assetHash: string, expected: number, filmCdn: boolean): Promise<void> {
+    const got = await this.cache.playlistSeconds(assetHash);
+    if (got < expected * 0.95) {
+      this.logger.warn(
+        `asset ${assetId} is shorter than the source: ${Math.round(got)} s of ${Math.round(expected)} s`,
+      );
+    }
+    if (!filmCdn) return;
+    try {
+      const stretch = await findStillStretch(this.cache.playlistPath(assetHash), got);
+      if (stretch) {
         this.logger.warn(
-          `asset ${assetId} is shorter than the source: ${Math.round(got)} s of ${Math.round(proxy.expectedSeconds)} s`,
+          `asset ${assetId} has a still picture for ${stretch.seconds} s from second ${stretch.fromSecond}`,
         );
       }
+    } catch (err) {
+      this.logger.warn(`asset ${assetId} picture check failed: ${(err as Error).message}`);
     }
   }
 
@@ -229,7 +275,8 @@ export class VideoPrefetchProcessor extends WorkerHost {
     audioUrl?: string,
     isLive = false,
     pageUrl?: string,
-  ): Promise<void> {
+    rejectStillStart = false,
+  ): Promise<"done" | "still"> {
     this.logger.log(`remuxing asset ${assetId} (${sourceUrl})`);
     const cacheDir = await this.cache.ensureDir(assetHash);
 
@@ -294,6 +341,7 @@ export class VideoPrefetchProcessor extends WorkerHost {
       pageUrl && this.resolver.isExtractorHost(pageUrl) ? ["direct", "pipe"] : ["direct"];
 
     let announcedReady = false;
+    let still = false;
     let lastReason = "";
 
     for (const mode of attempts) {
@@ -328,25 +376,45 @@ export class VideoPrefetchProcessor extends WorkerHost {
       // Playback starts as soon as a few segments exist: a two-hour film takes many minutes to
       // download in full, and nobody should stare at a spinner for that long. The playlist is an
       // HLS "event" playlist — it keeps growing while ffmpeg works and gets its ENDLIST at the end.
-      const readyWatcher = setInterval(async () => {
-        if (announcedReady) return;
+      // A film-CDN download waits longer: its first minutes are looked at before anyone sees them.
+      const announceIfFit = async (finished: boolean) => {
         const segments = await this.cache.countSegmentsInPlaylist(assetHash);
-        if (segments >= READY_AFTER_SEGMENTS) {
-          announcedReady = true;
-          await this.markReady(assetId, cacheDir).catch(() => {});
-          this.logger.log(`asset ${assetId} playable after ${segments} segments (download continues)`);
+        if (!finished && segments < READY_AFTER_SEGMENTS) return;
+        if (rejectStillStart) {
+          const seconds = await this.cache.playlistSeconds(assetHash);
+          if (!finished && seconds < START_WINDOW_SECONDS) return;
+          if (await this.startsStill(assetId, assetHash, seconds)) {
+            still = true;
+            proc.kill();
+            return;
+          }
         }
+        announcedReady = true;
+        await this.markReady(assetId, cacheDir);
+        if (!finished) this.logger.log(`asset ${assetId} playable after ${segments} segments (download continues)`);
+      };
+      let checking: Promise<void> | null = null;
+      const readyWatcher = setInterval(() => {
+        if (announcedReady || still || checking) return;
+        checking = announceIfFit(false)
+          .catch((err) => this.logger.warn(`asset ${assetId} ready check failed: ${(err as Error).message}`))
+          .finally(() => {
+            checking = null;
+          });
       }, 1000);
 
       const [exitCode, stderrText] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
       clearTimeout(timeout);
       clearInterval(readyWatcher);
       spawned.downloader?.kill();
+      await checking;
+      if (still) return "still";
 
       if (exitCode === 0) {
-        if (!announcedReady) await this.markReady(assetId, cacheDir);
+        if (!announcedReady) await announceIfFit(true);
+        if (still) return "still";
         this.logger.log(`asset ${assetId} fully downloaded at ${cacheDir} (${mode})`);
-        return;
+        return "done";
       }
 
       lastReason = timedOut
@@ -364,9 +432,24 @@ export class VideoPrefetchProcessor extends WorkerHost {
       // Keep what was downloaded and close the playlist so the player ends cleanly instead of
       // waiting forever for segments that will never come.
       await this.cache.closePlaylist(assetHash);
-      return;
+      return "done";
     }
     await this.markFailed(assetId, lastReason);
+    return "done";
+  }
+
+  // A check that cannot be run lets the video through.
+  private async startsStill(assetId: string, assetHash: string, seconds: number): Promise<boolean> {
+    try {
+      const look = await inspectStart(this.cache.playlistPath(assetHash), seconds);
+      this.logger.log(
+        `asset ${assetId} start looked at: ${look.readable} of ${look.samples} frames, still=${look.still}`,
+      );
+      return look.still;
+    } catch (err) {
+      this.logger.warn(`asset ${assetId} picture check failed: ${(err as Error).message}`);
+      return false;
+    }
   }
 
   // True when any stream is something MPEG-TS cannot carry for a browser. Unknown (probe failed or
